@@ -1,9 +1,9 @@
 import os
 import socket
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 XRAY = ("127.0.0.1", 10000)
+PORT = int(os.environ.get("PORT", "8080"))
 
 
 def pump(src, dst):
@@ -22,46 +22,59 @@ def pump(src, dst):
             pass
 
 
-class H(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-
-    def do_GET(self):
-        if self.path == "/goo" or self.path.startswith("/goo?"):
-            self._proxy()
+def handle(conn):
+    try:
+        conn.settimeout(30)
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = conn.recv(65536)
+            if not chunk:
+                conn.close()
+                return
+            buf += chunk
+            if len(buf) > 262144:
+                conn.close()
+                return
+        head, _, rest = buf.partition(b"\r\n\r\n")
+        line = head.split(b"\r\n", 1)[0].decode("latin-1", "replace")
+        parts = line.split(" ")
+        path = parts[1] if len(parts) > 1 else "/"
+        if path == "/goo" or path.startswith("/goo?"):
+            try:
+                upstream = socket.create_connection(XRAY, timeout=10)
+            except OSError:
+                conn.sendall(
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"
+                )
+                conn.close()
+                return
+            upstream.settimeout(None)
+            conn.settimeout(None)
+            upstream.sendall(head + b"\r\n\r\n" + rest)
+            t = threading.Thread(target=pump, args=(upstream, conn), daemon=True)
+            t.start()
+            pump(conn, upstream)
         else:
-            body = b"ok"
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-    def _proxy(self):
+            conn.sendall(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                b"Content-Length: 2\r\nConnection: close\r\n\r\nok"
+            )
+            conn.close()
+    except OSError:
         try:
-            upstream = socket.create_connection(XRAY, timeout=10)
+            conn.close()
         except OSError:
-            self.send_response(502)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
-        upstream.settimeout(None)
-        raw = f"{self.command} {self.path} {self.request_version}\r\n".encode()
-        for k, v in self.headers.items():
-            raw += f"{k}: {v}\r\n".encode()
-        raw += b"\r\n"
-        length = self.headers.get("Content-Length")
-        if length:
-            raw += self.rfile.read(int(length))
-        upstream.sendall(raw)
-        self.close_connection = True
-        t = threading.Thread(
-            target=pump, args=(upstream, self.connection), daemon=True
-        )
-        t.start()
-        pump(self.connection, upstream)
-
-    def log_message(self, *args):
-        pass
+            pass
 
 
-ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", "8080"))), H).serve_forever()
+def main():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("0.0.0.0", PORT))
+    srv.listen(128)
+    while True:
+        conn, _ = srv.accept()
+        threading.Thread(target=handle, args=(conn,), daemon=True).start()
+
+
+main()
