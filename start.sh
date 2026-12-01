@@ -23,4 +23,4 @@ cat > /tmp/config.json <<JSON
 JSON
 python3 /app/health.py &
 /app/xray run -config /tmp/config.json &
-exec /app/cloudflared tunnel --no-autoupdate run --token "$TUNNEL_TOKEN"
+exec /app/cloudflared tunnel --no-autoupdate --protocol http2 run --token "$TUNNEL_TOKEN"
